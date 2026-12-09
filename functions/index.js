@@ -617,7 +617,7 @@ async function loadHistoryItems(env) {
   const db = getDb(env);
   const { data, error } = await db
     .from(HISTORY_TABLE)
-    .select("key, source, target_name, region, namespace, platform, updated_at")
+    .select("id, key, source, target_name, region, namespace, platform, updated_at")
     .order("updated_at", { ascending: false });
 
   if (error) {
