@@ -4,6 +4,7 @@ Tencent EdgeOne Pages Functions app for triggering a GitHub Actions workflow to 
 
 ## Features
 
+- Multi-user login (accounts stored in EdgeOne PG, shared history data).
 - Password-protected web UI.
 - 30-minute signed login cookie.
 - Server-side GitHub repository dispatch.
@@ -33,7 +34,7 @@ Configure these variables in Tencent EdgeOne:
 
 | Name | Required | Description |
 | --- | --- | --- |
-| `PASSWORD` | Yes | Login password for the web UI. |
+| `PASSWORD` | No | Emergency master password: logs in with any username. Kept as fallback if the users table is unavailable. |
 | `GITHUB_TOKEN` | Yes | GitHub token used to call repository dispatch. |
 | `REPO_OWNER` | Yes | GitHub repository owner. |
 | `REPO_NAME` | Yes | GitHub repository name. |
@@ -49,6 +50,22 @@ The local `.env` file is ignored by Git and should not be committed.
 ## Database Setup
 
 Create the history table and seed initial data by running `sql/init_history.sql` in the EdgeOne PG SQL editor. It is idempotent (safe to re-run).
+
+Create the login users table by running `sql/init_users.sql` (also idempotent).
+
+## Adding Users
+
+Accounts live in the `docker_users` table and are shared — all users see the same history data. Passwords are stored as PBKDF2-SHA256 hashes (salted, 100000 iterations), never in plain text.
+
+Generate a new account (requires Node.js 18+):
+
+```bash
+node scripts/gen-user.mjs <username> <password>
+```
+
+The script prints an `insert ... on conflict` SQL statement. Paste and run it in the EdgeOne PG SQL editor. Re-running with the same username updates that user's password.
+
+Alternatively set the `PASSWORD` environment variable to use an emergency master password that logs in with any username — useful if the users table is temporarily unavailable. Remove it once normal accounts are in place.
 
 ## GitHub Token Permissions
 
@@ -66,7 +83,7 @@ For a fine-grained GitHub token, grant access to the target repository and allow
 | --- | --- | --- |
 | `/` | `GET` | Main Docker image sync UI. Requires login. |
 | `/login` | `GET` | Login page. |
-| `/login` | `POST` | Password verification and cookie creation. |
+| `/login` | `POST` | Username + password verification (users table or fallback password) and cookie creation. |
 | `/sync` | `POST` | Sends the GitHub repository dispatch request. Requires login. |
 | `/history` | `GET` | Returns previously submitted image sync history from EdgeOne PG. Requires login. |
 | `/history-page` | `GET` | Renders a table of source and target image history. Requires login. |
@@ -123,7 +140,9 @@ on:
 1. Push the repository to GitHub.
 2. Connect or deploy the project through Tencent EdgeOne Pages.
 3. Configure the required environment variables in EdgeOne.
-4. Visit `/login`, sign in, then use `/` to submit image sync jobs.
+4. Run `sql/init_users.sql` in the EdgeOne PG SQL editor to create the users table.
+5. Create an account: `node scripts/gen-user.mjs <username> <password>` and run the printed SQL in the PG editor.
+6. Visit `/login`, sign in with the account, then use `/` to submit image sync jobs.
 
 Recommended EdgeOne Pages build settings:
 

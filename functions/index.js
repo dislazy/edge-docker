@@ -1,6 +1,7 @@
 import { createClient } from "@edgeone/makers-pg";
 
 const COOKIE_NAME = "auth_token";
+const USERS_TABLE = "docker_users";
 const COOKIE_EXPIRATION = 30 * 60;
 const HISTORY_TABLE = "docker_sync_history";
 const INITIAL_HISTORY_ITEMS = [
@@ -99,15 +100,41 @@ export async function onRequest(context) {
 }
 
 async function handleLoginPost(request, env) {
-  const password = getRequiredEnv(env, "PASSWORD");
-  if (!password) {
-    return new Response("PASSWORD is not configured", { status: 500 });
+  const formData = await request.formData();
+  const username = String(formData.get("username") || "").trim();
+  const inputPassword = String(formData.get("password") || "");
+
+  if (!username || !inputPassword) {
+    return htmlResponse(renderLoginErrorPage(), 401);
   }
 
-  const formData = await request.formData();
-  const inputPassword = formData.get("password");
+  let authenticated = false;
 
-  if (inputPassword !== password) {
+  // 应急万能密码：PASSWORD 环境变量可用任意用户名登录；用户表异常时仍可进入
+  const fallbackPassword = getRequiredEnv(env, "PASSWORD");
+  if (fallbackPassword && timingSafeEqual(inputPassword, fallbackPassword)) {
+    authenticated = true;
+  }
+
+  // 用户表验证：用户名 + PBKDF2 哈希密码
+  if (!authenticated) {
+    try {
+      const db = getDb(env);
+      const { data, error } = await db
+        .from(USERS_TABLE)
+        .select("username, password_hash")
+        .eq("username", username)
+        .maybeSingle();
+
+      if (!error && data && (await verifyPasswordHash(inputPassword, data.password_hash))) {
+        authenticated = true;
+      }
+    } catch (_error) {
+      // 用户表未建或查询失败：按登录失败处理，不泄露内部错误
+    }
+  }
+
+  if (!authenticated) {
     return htmlResponse(renderLoginErrorPage(), 401);
   }
 
@@ -557,7 +584,10 @@ function renderLoginPage() {
         <h1 class="text-3xl font-bold text-center text-gray-800 mb-6">登录</h1>
         <form method="POST" class="space-y-4">
           <div>
-            <input type="password" name="password" id="password" placeholder="请输入密码" required class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-400">
+            <input type="text" name="username" id="username" placeholder="请输入用户名" required autocomplete="username" class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-400">
+          </div>
+          <div>
+            <input type="password" name="password" id="password" placeholder="请输入密码" required autocomplete="current-password" class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-400">
           </div>
           <div>
             <button type="submit" class="w-full bg-blue-400 hover:bg-blue-500 text-white font-bold py-2 px-4 rounded-lg transition duration-300">登录</button>
@@ -574,13 +604,13 @@ function renderLoginErrorPage() {
     <head>
       <meta charset="UTF-8">
       <meta name="viewport" content="width=device-width, initial-scale=1.0">
-      <title>密码错误</title>
+      <title>登录失败</title>
       <link rel="stylesheet" href="/tailwind.min.css">
     </head>
     <body class="min-h-screen bg-gradient-to-r from-pink-100 to-blue-100 flex items-center justify-center p-4">
       <div class="bg-white shadow-lg rounded-lg p-8 max-w-xl w-full">
-        <h1 class="text-3xl font-bold text-center text-gray-800 mb-6">密码错误</h1>
-        <p class="text-center text-gray-600 mb-6">您输入的密码不正确，请返回登录页重新输入。</p>
+        <h1 class="text-3xl font-bold text-center text-gray-800 mb-6">登录失败</h1>
+        <p class="text-center text-gray-600 mb-6">用户名或密码不正确，请返回登录页重新输入。</p>
         <div class="text-center">
           <a href="/login" class="block w-full bg-blue-400 hover:bg-blue-500 text-white font-bold py-2 px-4 rounded-lg transition duration-300 text-center">返回登录页</a>
         </div>
@@ -621,6 +651,51 @@ async function signSessionValue(value, env) {
   );
   const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(value));
   return bytesToBase64Url(new Uint8Array(signature));
+}
+
+// 密码哈希格式：pbkdf2$<iterations>$<salt_b64url>$<hash_b64url>
+async function verifyPasswordHash(inputPassword, storedHash) {
+  const parts = String(storedHash).split("$");
+  if (parts.length !== 4 || parts[0] !== "pbkdf2") {
+    return false;
+  }
+
+  const iterations = Number(parts[1]);
+  if (!Number.isInteger(iterations) || iterations <= 0) {
+    return false;
+  }
+
+  let salt;
+  try {
+    salt = base64UrlToBytes(parts[2]);
+  } catch (_error) {
+    return false;
+  }
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(inputPassword),
+    { name: "PBKDF2" },
+    false,
+    ["deriveBits"],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt, iterations, hash: "SHA-256" },
+    key,
+    256,
+  );
+  const computed = bytesToBase64Url(new Uint8Array(bits));
+  return timingSafeEqual(computed, parts[3]);
+}
+
+function base64UrlToBytes(value) {
+  const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
+  const binary = atob(normalized);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
 }
 
 function getCookie(request, name) {
