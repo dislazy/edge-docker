@@ -1,9 +1,8 @@
-import { getStore } from "@edgeone/pages-blob";
+import { createClient } from "@edgeone/makers-pg";
 
 const COOKIE_NAME = "auth_token";
 const COOKIE_EXPIRATION = 30 * 60;
-const HISTORY_STORE_NAME = "docker-sync-history";
-const HISTORY_STORE_KEY = "history.json";
+const HISTORY_TABLE = "docker_sync_history";
 const INITIAL_HISTORY_ITEMS = [
   historyItem("2026-07-14 03:32:29", "mattermost/mattermost-team-edition:11.8.3", "mattermost-team-edition:11.8.3"),
   historyItem("2026-07-13 02:35:14", "ghcr.io/mhsanaei/3x-ui:v3.5.0", "3x-ui:v3.5.0"),
@@ -209,6 +208,7 @@ async function handleHistoryPage(env) {
         <td class="px-4 py-3 align-top text-gray-600">${escapeHtml(item.key)}</td>
         <td class="px-4 py-3 align-top font-mono text-sm text-gray-800 break-all">${escapeHtml(item.source)}</td>
         <td class="px-4 py-3 align-top font-mono text-sm text-gray-800 break-all">${target}</td>
+        <td class="px-4 py-3 align-top text-sm text-gray-600 whitespace-nowrap">${escapeHtml(item.platform || "linux/amd64")}</td>
         <td class="px-4 py-3 align-top text-sm text-gray-500 whitespace-nowrap">${formatHistoryTime(item.updatedAt)}</td>
       </tr>`;
   }).join("");
@@ -237,11 +237,12 @@ async function handleHistoryPage(env) {
                 <th class="px-4 py-3 text-left text-sm font-bold text-gray-700">镜像</th>
                 <th class="px-4 py-3 text-left text-sm font-bold text-gray-700">Source</th>
                 <th class="px-4 py-3 text-left text-sm font-bold text-gray-700">Target</th>
+                <th class="px-4 py-3 text-left text-sm font-bold text-gray-700">平台</th>
                 <th class="px-4 py-3 text-left text-sm font-bold text-gray-700">更新时间</th>
               </tr>
             </thead>
             <tbody>
-              ${rows || `<tr><td colspan="4" class="px-4 py-8 text-center text-gray-500">暂无历史记录</td></tr>`}
+              ${rows || `<tr><td colspan="5" class="px-4 py-8 text-center text-gray-500">暂无历史记录</td></tr>`}
             </tbody>
           </table>
         </div>
@@ -374,7 +375,8 @@ async function handleMainPage(env) {
                   source: item.source,
                   target: item.targetName,
                   region: item.region || ${JSON.stringify(defaultRegion)},
-                  namespace: item.namespace || ${JSON.stringify(defaultNamespace)}
+                  namespace: item.namespace || ${JSON.stringify(defaultNamespace)},
+                  platform: item.platform || 'linux/amd64'
                 };
               },
               syncTargetFromSource() {
@@ -567,31 +569,66 @@ function parseRegion(registry) {
   return match ? match[1] : "";
 }
 
-function historyItem(updatedAt, source, targetName, region = "shanghai", namespace = "mirco_service") {
+function historyItem(updatedAt, source, targetName, region = "shanghai", namespace = "mirco_service", platform = "linux/amd64") {
   return {
     key: stripImageTag(source),
     source,
     targetName,
     region,
     namespace,
+    platform,
     updatedAt: `${updatedAt.replace(" ", "T")}.000Z`,
   };
 }
 
+function getDb(env) {
+  const url = getRequiredEnv(env, "EDGE_DOCKER_URL");
+  const key = getRequiredEnv(env, "EDGE_DOCKER_SECRET_KEY");
+  return createClient(url, key);
+}
+
+function rowToItem(row) {
+  return {
+    id: row.id,
+    key: row.key,
+    source: row.source,
+    targetName: row.target_name,
+    region: row.region,
+    namespace: row.namespace,
+    platform: row.platform || "linux/amd64",
+    updatedAt: row.updated_at,
+  };
+}
+
+function itemToRow(item) {
+  return {
+    ...(item.id ? { id: item.id } : {}),
+    key: item.key,
+    source: item.source,
+    target_name: item.targetName,
+    region: item.region,
+    namespace: item.namespace,
+    platform: item.platform || "linux/amd64",
+    updated_at: item.updatedAt,
+  };
+}
+
 async function loadHistoryItems(env) {
-  const store = getHistoryStore(env);
-  const items = await store.get(HISTORY_STORE_KEY, { type: "json", consistency: "strong" });
-  if (!items) {
-    const initialItems = sortHistoryItems(INITIAL_HISTORY_ITEMS);
-    await store.setJSON(HISTORY_STORE_KEY, initialItems);
-    return initialItems;
+  const db = getDb(env);
+  const { data, error } = await db
+    .from(HISTORY_TABLE)
+    .select("key, source, target_name, region, namespace, platform, updated_at")
+    .order("updated_at", { ascending: false });
+
+  if (error) {
+    throw new Error(`load history failed: ${error.code || ""} ${error.message}`);
   }
 
-  return Array.isArray(items) ? sortHistoryItems(items) : [];
+  return Array.isArray(data) ? sortHistoryItems(data.map(rowToItem)) : [];
 }
 
 async function saveHistoryItems(env, images) {
-  const store = getHistoryStore(env);
+  const db = getDb(env);
   const currentItems = await loadHistoryItems(env);
   const itemMap = new Map(currentItems.map((item) => [item.key, item]));
   const updatedAt = new Date().toISOString();
@@ -604,24 +641,24 @@ async function saveHistoryItems(env, images) {
       continue;
     }
 
+    const existing = itemMap.get(key);
     itemMap.set(key, {
+      id: existing ? existing.id : undefined,
       key,
       source,
       targetName,
       region: image.region,
       namespace: image.namespace,
+      platform: image.platform || "linux/amd64",
       updatedAt,
     });
   }
 
-  await store.setJSON(HISTORY_STORE_KEY, sortHistoryItems([...itemMap.values()]));
-}
-
-function getHistoryStore(env) {
-  return getStore({
-    name: env.BLOB_STORE_NAME || HISTORY_STORE_NAME,
-    consistency: "strong",
-  });
+  const rows = sortHistoryItems([...itemMap.values()]).map(itemToRow);
+  const { error } = await db.from(HISTORY_TABLE).upsert(rows);
+  if (error) {
+    throw new Error(`save history failed: ${error.code || ""} ${error.message}`);
+  }
 }
 
 function sortHistoryItems(items) {
