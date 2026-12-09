@@ -1,0 +1,60 @@
+# 同步镜像仓库的镜像到阿里云仓库
+name: Sync Dokcer Image To Aliyun Repo By Api
+
+# 顶层新增，允许写入代码库
+permissions:
+  contents: write
+
+on:
+  repository_dispatch:
+    types: sync_docker
+
+jobs:
+  sync-task:
+    # The type of runner that the job will run on
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        #接收Api的参数
+        images: '${{ github.event.client_payload.images }}'
+
+    # Steps represent a sequence of tasks that will be executed as part of the job
+    steps:
+     # 仅在同步超大镜像时使用（由前端 freeDisk 开关控制，默认不执行）
+      - name: Free Disk Space (Ubuntu)
+        if: ${{ matrix.images.freeDisk == true }}
+        uses: jlumbroso/free-disk-space@main
+        with:
+          # this might remove tools that are actually needed,
+          # if set to "true" but frees about 6 GB
+          tool-cache: false
+
+          # all of these default to true, but feel free to set to
+          # "false" if necessary for your workflow
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - uses: actions/checkout@v6
+      - name: sync ${{ matrix.images.source }}
+        run: |
+          docker login  --username=${{secrets.SOURCE_USERNAME}} --password=${{secrets.SOURCE_PASSWORD}}
+          docker pull --platform=${{ matrix.images.platform || 'linux/amd64' }} $source_docker_image
+          docker tag $source_docker_image $target_docker_image
+          docker login --username=${{secrets.DOCKER_USERNAME}} --password=${{secrets.DOCKER_PASSWORD}} registry.cn-${{matrix.images.region}}.aliyuncs.com
+          docker push $target_docker_image
+
+          # 生成日志记录到单独的文件
+          mkdir -p logs
+          TIMESTAMP=$(date -u +'%Y-%m-%d %H:%M:%S')
+          echo "| ${TIMESTAMP} | ${source_docker_image} | ${target_docker_image} | success |" >> logs/sync.log
+
+          # 发送消息
+          curl -k -X POST -H  'Content-Type: application/json' https://huyu.songbo.fun/message -d '{"title":"镜像同步成功","content": "[任务名称]: Sync Dokcer Image To Aliyun Repo By Api \n[原始镜像]：'$source_docker_image' \n[目标镜像]：'$target_docker_image' \n[执行结果]: success  :tada:" }'
+        env:
+          source_docker_image:  ${{ matrix.images.source }}
+          target_docker_image: registry.cn-${{matrix.images.region}}.aliyuncs.com/${{matrix.images.namespace}}/${{ matrix.images.target }}

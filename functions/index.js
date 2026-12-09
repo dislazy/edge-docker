@@ -144,6 +144,7 @@ async function handleSyncPost(request, env) {
     region: String(item.region || "shanghai").trim(),
     namespace: String(item.namespace || "mirco_service").trim(),
     platform: String(item.platform || "linux/amd64").trim(),
+    freeDisk: item.freeDisk === true,
   }));
 
   const response = await fetch(
@@ -290,6 +291,17 @@ async function handleMainPage(env) {
               <label class="block text-gray-700 text-sm font-bold mb-2">命名空间:</label>
               <input type="text" v-model.trim="image.namespace" class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-400">
             </div>
+            <div class="mb-4">
+              <label class="block text-gray-700 text-sm font-bold mb-2">平台架构:</label>
+              <select v-model="image.platform" class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-400">
+                <option value="linux/amd64">linux/amd64（默认）</option>
+                <option value="linux/arm64">linux/arm64</option>
+              </select>
+            </div>
+            <div class="mb-4 flex items-center">
+              <input type="checkbox" v-model="image.freeDisk" id="freeDisk" class="mr-2 h-4 w-4">
+              <label for="freeDisk" class="text-gray-700 text-sm">镜像较大，同步前先清理磁盘空间（默认不勾选）</label>
+            </div>
           </div>
           <div>
             <button @click="syncImage" type="button" class="w-full bg-green-400 hover:bg-green-500 text-white font-bold py-2 px-4 rounded-lg transition duration-300" :disabled="loading">
@@ -324,7 +336,9 @@ async function handleMainPage(env) {
                   source: 'vaultwarden/server:1.26.0',
                   target: 'bitwarden:1.26.0',
                   region: ${JSON.stringify(defaultRegion)},
-                  namespace: ${JSON.stringify(defaultNamespace)}
+                  namespace: ${JSON.stringify(defaultNamespace)},
+                  platform: 'linux/amd64',
+                  freeDisk: false
                 },
                 historyItems: [],
                 selectedHistoryKey: '',
@@ -356,6 +370,7 @@ async function handleMainPage(env) {
                   return;
                 }
                 this.image = {
+                  ...this.image,
                   source: item.source,
                   target: item.targetName,
                   region: item.region || ${JSON.stringify(defaultRegion)},
