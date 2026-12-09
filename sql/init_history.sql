@@ -9,8 +9,16 @@ create table if not exists public.docker_sync_history (
   region text not null default 'shanghai',
   namespace text not null default 'mirco_service',
   platform text not null default 'linux/amd64',
+  sync_status text not null default '',
+  sync_message text not null default '',
+  synced_at timestamptz,
   updated_at timestamptz not null default now()
 );
+
+-- 兼容已有表：幂等新增同步结果字段
+alter table public.docker_sync_history add column if not exists sync_status text not null default '';
+alter table public.docker_sync_history add column if not exists sync_message text not null default '';
+alter table public.docker_sync_history add column if not exists synced_at timestamptz;
 
 create index if not exists docker_sync_history_updated_at_idx
   on public.docker_sync_history (updated_at desc);

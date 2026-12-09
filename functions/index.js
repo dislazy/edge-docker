@@ -55,6 +55,14 @@ export async function onRequest(context) {
     return methodNotAllowed();
   }
 
+  // GitHub Action 回调：用独立 token 鉴权，不走登录 session
+  if (url.pathname === "/sync-result") {
+    if (request.method !== "POST") {
+      return methodNotAllowed();
+    }
+    return handleSyncResultPost(request, env);
+  }
+
   const authenticated = await hasValidSession(request, env);
   if (!authenticated) {
     const loginUrl = new URL(request.url);
@@ -195,6 +203,69 @@ async function handleSyncPost(request, env) {
   return jsonResponse({ message: "sync request sent", pullCommands, historySaved, historyError });
 }
 
+// GitHub Action 同步结果回调：按 source 定位记录并写入状态
+async function handleSyncResultPost(request, env) {
+  const callbackToken = getRequiredEnv(env, "SYNC_CALLBACK_TOKEN");
+  if (!callbackToken) {
+    return jsonResponse({ message: "SYNC_CALLBACK_TOKEN is not configured" }, 500);
+  }
+
+  const authHeader = request.headers.get("Authorization") || "";
+  const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
+  if (!timingSafeEqual(bearer, callbackToken)) {
+    return jsonResponse({ message: "Unauthorized" }, 401);
+  }
+
+  let payload;
+  try {
+    payload = await request.json();
+  } catch (_error) {
+    return jsonResponse({ message: "Invalid JSON request body" }, 400);
+  }
+
+  const source = String(payload.source || "").trim();
+  const status = payload.status === "success" ? "success" : "failed";
+  const syncMessage = String(payload.message || "").slice(0, 1000);
+  const key = stripImageTag(source);
+  if (!key) {
+    return jsonResponse({ message: "source is required" }, 400);
+  }
+
+  // 先尝试精确更新已有记录；未命中则插入一条，保证结果不会丢
+  const db = getDb(env);
+  const updatedAt = new Date().toISOString();
+  const { data, error } = await db
+    .from(HISTORY_TABLE)
+    .update({
+      sync_status: status,
+      sync_message: syncMessage,
+      synced_at: updatedAt,
+    })
+    .eq("key", key)
+    .select("key");
+
+  if (error) {
+    return jsonResponse({ message: `update sync result failed: ${error.message}` }, 500);
+  }
+
+  if (!Array.isArray(data) || data.length === 0) {
+    const { error: insertError } = await db.from(HISTORY_TABLE).insert({
+      key,
+      source,
+      target_name: getImageNameWithTag(source),
+      sync_status: status,
+      sync_message: syncMessage,
+      synced_at: updatedAt,
+      updated_at: updatedAt,
+    });
+    if (insertError) {
+      return jsonResponse({ message: `insert sync result failed: ${insertError.message}` }, 500);
+    }
+  }
+
+  return jsonResponse({ code: 0, message: "ok", key, status });
+}
+
 async function handleHistoryGet(env) {
   return jsonResponse({ items: await loadHistoryItems(env) });
 }
@@ -203,13 +274,20 @@ async function handleHistoryPage(env) {
   const items = await loadHistoryItems(env);
   const rows = items.map((item) => {
     const target = `registry.cn-${escapeHtml(item.region || "shanghai")}.aliyuncs.com/${escapeHtml(item.namespace || "mirco_service")}/${escapeHtml(item.targetName)}`;
+    const status = item.syncStatus;
+    const statusBadge = status === "success"
+      ? `<span class="px-2 py-1 rounded text-xs font-bold bg-green-100 text-green-700" title="${escapeHtml(item.syncMessage || "")}">同步成功</span>`
+      : status === "failed"
+        ? `<span class="px-2 py-1 rounded text-xs font-bold bg-red-100 text-red-700" title="${escapeHtml(item.syncMessage || "")}">同步失败</span>`
+        : `<span class="px-2 py-1 rounded text-xs font-bold bg-gray-100 text-gray-500">待同步</span>`;
     return `
       <tr class="border-b border-gray-200">
         <td class="px-4 py-3 align-top text-gray-600">${escapeHtml(item.key)}</td>
         <td class="px-4 py-3 align-top font-mono text-sm text-gray-800 break-all">${escapeHtml(item.source)}</td>
         <td class="px-4 py-3 align-top font-mono text-sm text-gray-800 break-all">${target}</td>
         <td class="px-4 py-3 align-top text-sm text-gray-600 whitespace-nowrap">${escapeHtml(item.platform || "linux/amd64")}</td>
-        <td class="px-4 py-3 align-top text-sm text-gray-500 whitespace-nowrap">${formatHistoryTime(item.updatedAt)}</td>
+        <td class="px-4 py-3 align-top text-sm whitespace-nowrap">${statusBadge}</td>
+        <td class="px-4 py-3 align-top text-sm text-gray-500 whitespace-nowrap">${formatHistoryTime(item.syncedAt || item.updatedAt)}</td>
       </tr>`;
   }).join("");
 
@@ -238,11 +316,12 @@ async function handleHistoryPage(env) {
                 <th class="px-4 py-3 text-left text-sm font-bold text-gray-700">Source</th>
                 <th class="px-4 py-3 text-left text-sm font-bold text-gray-700">Target</th>
                 <th class="px-4 py-3 text-left text-sm font-bold text-gray-700">平台</th>
-                <th class="px-4 py-3 text-left text-sm font-bold text-gray-700">更新时间</th>
+                <th class="px-4 py-3 text-left text-sm font-bold text-gray-700">状态</th>
+                <th class="px-4 py-3 text-left text-sm font-bold text-gray-700">同步时间</th>
               </tr>
             </thead>
             <tbody>
-              ${rows || `<tr><td colspan="5" class="px-4 py-8 text-center text-gray-500">暂无历史记录</td></tr>`}
+              ${rows || `<tr><td colspan="6" class="px-4 py-8 text-center text-gray-500">暂无历史记录</td></tr>`}
             </tbody>
           </table>
         </div>
@@ -596,6 +675,9 @@ function rowToItem(row) {
     region: row.region,
     namespace: row.namespace,
     platform: row.platform || "linux/amd64",
+    syncStatus: row.sync_status || "",
+    syncMessage: row.sync_message || "",
+    syncedAt: row.synced_at || "",
     updatedAt: row.updated_at,
   };
 }
@@ -617,7 +699,7 @@ async function loadHistoryItems(env) {
   const db = getDb(env);
   const { data, error } = await db
     .from(HISTORY_TABLE)
-    .select("id, key, source, target_name, region, namespace, platform, updated_at")
+    .select("id, key, source, target_name, region, namespace, platform, sync_status, sync_message, synced_at, updated_at")
     .order("updated_at", { ascending: false });
 
   if (error) {

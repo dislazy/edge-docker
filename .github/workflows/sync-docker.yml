@@ -40,21 +40,45 @@ jobs:
           swap-storage: true
 
       - uses: actions/checkout@v6
+
       - name: sync ${{ matrix.images.source }}
+        id: sync
+        continue-on-error: true
         run: |
           docker login  --username=${{secrets.SOURCE_USERNAME}} --password=${{secrets.SOURCE_PASSWORD}}
           docker pull --platform=${{ matrix.images.platform || 'linux/amd64' }} $source_docker_image
           docker tag $source_docker_image $target_docker_image
           docker login --username=${{secrets.DOCKER_USERNAME}} --password=${{secrets.DOCKER_PASSWORD}} registry.cn-${{matrix.images.region}}.aliyuncs.com
           docker push $target_docker_image
-
-          # 生成日志记录到单独的文件
-          mkdir -p logs
-          TIMESTAMP=$(date -u +'%Y-%m-%d %H:%M:%S')
-          echo "| ${TIMESTAMP} | ${source_docker_image} | ${target_docker_image} | success |" >> logs/sync.log
-
-          # 发送消息
-          curl -k -X POST -H  'Content-Type: application/json' https://huyu.songbo.fun/message -d '{"title":"镜像同步成功","content": "[任务名称]: Sync Dokcer Image To Aliyun Repo By Api \n[原始镜像]：'$source_docker_image' \n[目标镜像]：'$target_docker_image' \n[执行结果]: success  :tada:" }'
         env:
           source_docker_image:  ${{ matrix.images.source }}
           target_docker_image: registry.cn-${{matrix.images.region}}.aliyuncs.com/${{matrix.images.namespace}}/${{ matrix.images.target }}
+
+      # 回写同步结果到数据库 + 发送消息通知（无论成功失败都执行）
+      - name: report result
+        if: always()
+        env:
+          CALLBACK_URL: ${{ secrets.SYNC_CALLBACK_URL }}
+          CALLBACK_TOKEN: ${{ secrets.SYNC_CALLBACK_TOKEN }}
+          SOURCE: ${{ matrix.images.source }}
+          TARGET: registry.cn-${{matrix.images.region}}.aliyuncs.com/${{matrix.images.namespace}}/${{ matrix.images.target }}
+          SYNC_STATUS: ${{ steps.sync.outcome }}
+        run: |
+          STATUS="failed"
+          TITLE="镜像同步失败"
+          if [ "$SYNC_STATUS" = "success" ]; then
+            STATUS="success"
+            TITLE="镜像同步成功"
+          fi
+
+          # 回写数据库标记同步结果
+          if [ -n "$CALLBACK_URL" ] && [ -n "$CALLBACK_TOKEN" ]; then
+            curl -sS -X POST "$CALLBACK_URL" \
+              -H 'Content-Type: application/json' \
+              -H "Authorization: Bearer $CALLBACK_TOKEN" \
+              -d "{\"source\":\"$SOURCE\",\"status\":\"$STATUS\"}" || echo "callback failed"
+          fi
+
+          # 发送消息通知
+          curl -k -X POST -H 'Content-Type: application/json' https://huyu.songbo.fun/message \
+            -d "{\"title\":\"$TITLE\",\"content\":\"[任务名称]: Sync Dokcer Image To Aliyun Repo By Api \\n[原始镜像]: $SOURCE \\n[目标镜像]: $TARGET \\n[执行结果]: $STATUS\"}"
