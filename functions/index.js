@@ -257,6 +257,8 @@ async function handleSyncPost(request, env) {
   let historyError = "";
   try {
     await saveHistoryItems(env, normalizedImages);
+    // 清空上一轮结果，前端轮询只认本轮回调，避免旧 success 误判/一直等待
+    await resetSyncStatus(env, normalizedImages.map((image) => stripImageTag(image.source)));
   } catch (error) {
     console.warn("Save sync history failed:", error);
     historySaved = false;
@@ -665,24 +667,20 @@ async function handleMainPage(env) {
               },
               startPolling(key) {
                 this.stopPolling();
-                this.syncStatusText = '同步中…（自动刷新状态）';
-                const submittedAt = Date.now();
                 let ticks = 0;
-                this.pollTimer = setInterval(async () => {
+                const tick = async () => {
                   ticks += 1;
-                  // 最多轮询 10 分钟（每 10 秒一次）
-                  if (ticks > 60) {
+                  // 最多轮询 10 分钟（每 5 秒一次）
+                  if (ticks > 120) {
                     this.stopPolling();
-                    this.syncStatusText = '状态刷新超时，请到历史页查看结果';
+                    this.syncStatusText = '⚠️ 未收到同步结果回调（请检查 GitHub Secrets 的 SYNC_CALLBACK_URL / SYNC_CALLBACK_TOKEN），可到历史页或 GitHub Actions 查看';
                     return;
                   }
+                  this.syncStatusText = '同步中…已等待 ' + (ticks * 5) + ' 秒（自动刷新）';
                   await this.loadHistory();
                   const item = this.historyItems.find(h => h.key === key);
-                  if (!item || !item.syncStatus || !item.syncedAt) {
-                    return;
-                  }
-                  // 只认本次提交之后回写的结果
-                  if (new Date(item.syncedAt).getTime() < submittedAt - 60000) {
+                  // 提交时服务端已清空旧状态，出现状态即本轮回调结果
+                  if (!item || !item.syncStatus) {
                     return;
                   }
                   this.stopPolling();
@@ -691,7 +689,9 @@ async function handleMainPage(env) {
                   } else {
                     this.syncStatusText = '❌ 同步失败' + (item.syncMessage ? '：' + item.syncMessage : '，详情见历史页');
                   }
-                }, 10000);
+                };
+                this.pollTimer = setInterval(tick, 5000);
+                tick();
               }
             },
             watch: {
@@ -983,6 +983,21 @@ async function saveHistoryItems(env, images) {
         throw new Error(`save history failed: ${insertError.code || ""} ${insertError.message}`);
       }
     }
+  }
+}
+
+// 新一轮同步开始时重置旧结果，避免前端把上一次的成功/失败误认为本次状态
+async function resetSyncStatus(env, keys) {
+  if (!keys.length) {
+    return;
+  }
+  const db = getDb(env);
+  const { error } = await db
+    .from(HISTORY_TABLE)
+    .update({ sync_status: "", sync_message: "", synced_at: null })
+    .in("key", keys);
+  if (error) {
+    throw new Error(`reset sync status failed: ${error.code || ""} ${error.message}`);
   }
 }
 
