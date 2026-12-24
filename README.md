@@ -47,14 +47,31 @@ Configure these variables in Tencent EdgeOne:
 | `EDGE_DOCKER_URL` | Yes | EdgeOne PG Data API URL (`…/rest/v1`). |
 | `EDGE_DOCKER_PUBLISHABLE_KEY` | No | Public key (`pk_`). Not used by the server; kept for reference. |
 | `EDGE_DOCKER_SECRET_KEY` | Yes | Secret key (`sk_`), server-only, bypasses RLS. |
+| `SYNC_CALLBACK_TOKEN` | Yes | Bearer token for the `/sync-result` callback. Must equal the GitHub secret `SYNC_CALLBACK_TOKEN`. Generate a strong random value. |
 
 The local `.env` file is ignored by Git and should not be committed.
 
+## GitHub Repository Secrets
+
+Configure these in GitHub → repo → Settings → Secrets and variables → Actions:
+
+| Name | Required | Description |
+| --- | --- | --- |
+| `DOCKER_USERNAME` | Yes | Aliyun registry login username. |
+| `DOCKER_PASSWORD` | Yes | Aliyun registry login password. |
+| `SOURCE_USERNAME` | No | Source registry username (only if the source registry requires login, e.g. private Docker Hub images). |
+| `SOURCE_PASSWORD` | No | Source registry password. |
+| `SYNC_CALLBACK_URL` | Yes | Full callback URL: `https://<your-domain>/sync-result`. Without it, sync results are never written back and the page keeps showing "syncing". |
+| `SYNC_CALLBACK_TOKEN` | Yes | Must be identical to the EdgeOne env `SYNC_CALLBACK_TOKEN`. |
+
 ## Database Setup
 
-Create the history table and seed initial data by running `sql/init_history.sql` in the EdgeOne PG SQL editor. It is idempotent (safe to re-run).
+Run both scripts in the EdgeOne PG SQL editor. Both are idempotent (safe to re-run on an existing database):
 
-Create the login users table by running `sql/init_users.sql` (also idempotent).
+1. `sql/init_history.sql` — creates `docker_sync_history`, adds sync-result columns (`sync_status`, `sync_message`, `synced_at`) and the unique index on `key` if missing, seeds initial data.
+2. `sql/init_users.sql` — creates `docker_users`, adds login-protection columns (`failed_attempts`, `locked_until`) if missing.
+
+No manual schema changes are needed beyond running these two scripts; the `historyId` callback flow uses the existing `id` primary key.
 
 ## Adding Users
 
