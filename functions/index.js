@@ -2,41 +2,10 @@ import { createClient } from "@edgeone/makers-pg";
 
 const COOKIE_NAME = "auth_token";
 const USERS_TABLE = "docker_users";
+const MAX_FAILED_ATTEMPTS = 5;
+const LOCK_MINUTES = 15;
 const COOKIE_EXPIRATION = 30 * 60;
 const HISTORY_TABLE = "docker_sync_history";
-const INITIAL_HISTORY_ITEMS = [
-  historyItem("2026-07-14 03:32:29", "mattermost/mattermost-team-edition:11.8.3", "mattermost-team-edition:11.8.3"),
-  historyItem("2026-07-13 02:35:14", "ghcr.io/mhsanaei/3x-ui:v3.5.0", "3x-ui:v3.5.0"),
-  historyItem("2026-06-26 10:41:40", "headscale/headscale:stable", "headscale:v0.29"),
-  historyItem("2026-06-26 10:34:52", "ssliunian/derper:v1.98.5", "derper:v1.98.5"),
-  historyItem("2026-06-26 07:47:47", "ssliunian/openvpn:latest", "openvpn:latest"),
-  historyItem("2026-06-24 10:39:45", "ghcr.io/home-assistant/home-assistant:stable", "home-assistant:stable"),
-  historyItem("2026-06-11 09:43:26", "monica:4.1.2-fpm-alpine", "monica:4.1.2-fpm-alpine"),
-  historyItem("2026-06-01 09:44:07", "authelia/authelia:4.39.20", "authelia:4.39.20"),
-  historyItem("2026-05-26 05:49:21", "louislam/uptime-kuma:2.3.2", "uptime-kuma:2.3.2"),
-  historyItem("2026-05-25 06:23:07", "codercom/code-server:4.121.0-39", "code-server:4.121.0-39"),
-  historyItem("2026-04-27 07:20:06", "nikolaik/python-nodejs:python3.11-nodejs20", "python-nodejs:python3.11-nodejs20"),
-  historyItem("2026-04-27 03:25:23", "vaultwarden/server:1.35.8", "bitwarden:1.35.8"),
-  historyItem("2026-04-23 14:57:38", "zhulinsen/daily_stock_analysis:latest", "daily_stock_analysis:latest"),
-  historyItem("2026-04-13 05:50:13", "openilink/openilink-hub:0.1.31", "openilink-hub:0.1.31"),
-  historyItem("2026-03-17 03:59:39", "ghcr.io/mtvpls/moontvplus:latest", "moontvplus:latest"),
-  historyItem("2026-03-13 07:09:27", "alpine/openclaw:2026.3.12", "openclaw:2026.3.12"),
-  historyItem("2026-02-24 03:26:26", "calciumion/new-api:v0.10.9", "new-api:v0.10.9"),
-  historyItem("2026-02-24 03:26:24", "redis:7.2.13", "redis:7.2.13"),
-  historyItem("2026-02-24 03:17:40", "stirlingtools/stirling-pdf:2.5.3-ultra-lite", "stirling-pdf:2.5.3-ultra-lite"),
-  historyItem("2026-02-24 03:17:11", "henrygd/beszel:0.18.4", "beszel:0.18.4"),
-  historyItem("2026-02-24 03:17:10", "henrygd/beszel-agent:0.18.4", "beszel-agent:0.18.4"),
-  historyItem("2026-01-01 01:08:03", "su3817807/ctyun:latest", "ctyun:latest"),
-  historyItem("2025-12-31 10:36:03", "hezhizheng/go-wxpush:v3", "go-wxpush:v3"),
-  historyItem("2025-12-30 09:08:28", "nginx:1.28.1-alpine", "nginx:1.28.1-alpine"),
-  historyItem("2025-12-16 03:27:16", "ghcr.io/hkuds/lightrag:latest", "lightrag:latest"),
-  historyItem("2025-12-15 02:45:27", "infiniflow/ragflow:v0.21.1", "ragflow:v0.21.1"),
-  historyItem("2025-12-12 09:41:12", "idootop/migpt-next:latest", "migpt-next:latest"),
-  historyItem("2025-12-09 09:25:36", "vllm/vllm-openai:latest", "vllm-openai:latest"),
-  historyItem("2025-12-02 09:29:17", "nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04", "cuda:12.4.1-cudnn-runtime-ubuntu22.04"),
-  historyItem("2025-12-02 06:46:37", "lobehub/lobehub:2.0.0-next.144", "lobehub:2.0.0-next.144"),
-  historyItem("2025-12-02 06:31:42", "kodcloud/kodbox:latest", "kodbox:1.64"),
-];
 
 export async function onRequest(context) {
   const { request, env } = context;
@@ -78,11 +47,24 @@ export async function onRequest(context) {
     return handleSyncPost(request, env);
   }
 
+  if (url.pathname === "/logout") {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        "Set-Cookie": `${COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict`,
+        Location: "/login",
+      },
+    });
+  }
+
   if (url.pathname === "/history") {
-    if (request.method !== "GET") {
-      return methodNotAllowed();
+    if (request.method === "GET") {
+      return handleHistoryGet(env);
     }
-    return handleHistoryGet(env);
+    if (request.method === "DELETE") {
+      return handleHistoryDelete(request, env);
+    }
+    return methodNotAllowed();
   }
 
   if (url.pathname === "/history-page") {
@@ -108,44 +90,90 @@ async function handleLoginPost(request, env) {
     return htmlResponse(renderLoginErrorPage(), 401);
   }
 
-  let authenticated = false;
+  // 签名密钥必须显式配置，否则拒绝签发会话（避免用可猜测的固定串签名）
+  if (!getSessionSecret(env)) {
+    console.error("[login] SESSION_SECRET / PASSWORD not configured");
+    return new Response("SESSION_SECRET is not configured", { status: 500 });
+  }
 
-  // 应急万能密码：PASSWORD 环境变量可用任意用户名登录；用户表异常时仍可进入
+  // 应急万能密码：PASSWORD 环境变量可用任意用户名登录，不受锁定影响
   const fallbackPassword = getRequiredEnv(env, "PASSWORD");
   if (fallbackPassword && timingSafeEqual(inputPassword, fallbackPassword)) {
-    authenticated = true;
+    return loginSuccessResponse(env);
   }
 
-  // 用户表验证：用户名 + PBKDF2 哈希密码
-  if (!authenticated) {
-    try {
-      const db = getDb(env);
-      const { data, error } = await db
-        .from(USERS_TABLE)
-        .select("username, password_hash")
-        .eq("username", username)
-        .maybeSingle();
-
-      if (!error && data && (await verifyPasswordHash(inputPassword, data.password_hash))) {
-        authenticated = true;
-      }
-    } catch (_error) {
-      // 用户表未建或查询失败：按登录失败处理，不泄露内部错误
+  // 用户表验证：用户名 + PBKDF2 哈希密码 + 失败锁定
+  let db;
+  let row;
+  try {
+    db = getDb(env);
+    const { data, error } = await db
+      .from(USERS_TABLE)
+      .select("username, password_hash, failed_attempts, locked_until")
+      .eq("username", username)
+      .maybeSingle();
+    if (error) {
+      throw new Error(`query failed: ${error.code || ""} ${error.message || ""}`);
     }
-  }
-
-  if (!authenticated) {
+    row = data;
+  } catch (error) {
+    console.error("[login] user lookup failed:", error.message || error);
     return htmlResponse(renderLoginErrorPage(), 401);
   }
 
-  const token = await createSessionToken(env);
-  return new Response("Login Successful", {
-    status: 302,
-    headers: {
-      "Set-Cookie": `${COOKIE_NAME}=${token}; Path=/; Max-Age=${COOKIE_EXPIRATION}; HttpOnly; Secure; SameSite=Strict`,
-      Location: "/",
-    },
-  });
+  if (!row) {
+    return htmlResponse(renderLoginErrorPage(), 401);
+  }
+
+  // 锁定期内直接拒绝（正确密码也不放行）
+  if (row.locked_until && new Date(row.locked_until).getTime() > Date.now()) {
+    return htmlResponse(renderLoginErrorPage("尝试次数过多，账号已临时锁定，请稍后再试。"), 401);
+  }
+
+  const passwordOk = await verifyPasswordHash(inputPassword, row.password_hash);
+  if (passwordOk) {
+    // 登录成功：清零失败计数与锁定
+    try {
+      const { error } = await db
+        .from(USERS_TABLE)
+        .update({ failed_attempts: 0, locked_until: null })
+        .eq("username", username);
+      if (error) {
+        console.error("[login] reset attempts failed:", error.message || error);
+      }
+    } catch (error) {
+      console.error("[login] reset attempts failed:", error.message || error);
+    }
+    return loginSuccessResponse(env);
+  }
+
+  // 登录失败：递增计数，达阈值则锁定
+  const attempts = (Number(row.failed_attempts) || 0) + 1;
+  const patch = attempts >= MAX_FAILED_ATTEMPTS
+    ? { failed_attempts: 0, locked_until: new Date(Date.now() + LOCK_MINUTES * 60 * 1000).toISOString() }
+    : { failed_attempts: attempts };
+  try {
+    const { error } = await db.from(USERS_TABLE).update(patch).eq("username", username);
+    if (error) {
+      console.error("[login] record failure failed:", error.message || error);
+    }
+  } catch (error) {
+    console.error("[login] record failure failed:", error.message || error);
+  }
+
+  return htmlResponse(renderLoginErrorPage(), 401);
+}
+
+function loginSuccessResponse(env) {
+  return createSessionToken(env).then((token) =>
+    new Response("Login Successful", {
+      status: 302,
+      headers: {
+        "Set-Cookie": `${COOKIE_NAME}=${token}; Path=/; Max-Age=${COOKIE_EXPIRATION}; HttpOnly; Secure; SameSite=Strict`,
+        Location: "/",
+      },
+    }),
+  );
 }
 
 async function handleSyncPost(request, env) {
@@ -168,8 +196,8 @@ async function handleSyncPost(request, env) {
   }
 
   const images = Array.isArray(payload.images) ? payload.images : [];
-  if (!images.length || images.some((item) => !item.source || !item.target)) {
-    return jsonResponse({ message: "请填写完整的镜像信息" }, 400);
+  if (!images.length || images.length > 10 || images.some((item) => !item || !item.source || !item.target)) {
+    return jsonResponse({ message: "请填写完整的镜像信息（单次最多 10 条）" }, 400);
   }
 
   const normalizedImages = images.map((item) => ({
@@ -180,6 +208,14 @@ async function handleSyncPost(request, env) {
     platform: String(item.platform || "linux/amd64").trim(),
     freeDisk: item.freeDisk === true,
   }));
+
+  // 白名单校验：这些字段会进入 GitHub Actions 的 shell 命令，必须严格限制字符
+  for (const image of normalizedImages) {
+    const invalid = validateSyncImage(image);
+    if (invalid) {
+      return jsonResponse({ message: invalid }, 400);
+    }
+  }
 
   const response = await fetch(
     `https://api.github.com/repos/${repoOwner}/${repoName}/dispatches`,
@@ -297,6 +333,27 @@ async function handleHistoryGet(env) {
   return jsonResponse({ items: await loadHistoryItems(env) });
 }
 
+async function handleHistoryDelete(request, env) {
+  let payload;
+  try {
+    payload = await request.json();
+  } catch (_error) {
+    return jsonResponse({ message: "Invalid JSON request body" }, 400);
+  }
+
+  const key = String(payload.key || "").trim();
+  if (!key || key.length > 255) {
+    return jsonResponse({ message: "key is required" }, 400);
+  }
+
+  const db = getDb(env);
+  const { data, error } = await db.from(HISTORY_TABLE).delete().eq("key", key).select("key");
+  if (error) {
+    return jsonResponse({ message: `delete history failed: ${error.message}` }, 500);
+  }
+  return jsonResponse({ code: 0, message: "ok", deleted: Array.isArray(data) ? data.length : 0 });
+}
+
 async function handleHistoryPage(env) {
   const items = await loadHistoryItems(env);
   const rows = items.map((item) => {
@@ -308,13 +365,14 @@ async function handleHistoryPage(env) {
         ? `<span class="px-2 py-1 rounded text-xs font-bold bg-red-100 text-red-700" title="${escapeHtml(item.syncMessage || "")}">同步失败</span>`
         : `<span class="px-2 py-1 rounded text-xs font-bold bg-gray-100 text-gray-500">待同步</span>`;
     return `
-      <tr class="border-b border-gray-200">
+      <tr class="border-b border-gray-200 history-row" data-search="${escapeHtml((item.key + " " + item.source + " " + target).toLowerCase())}">
         <td class="px-4 py-3 align-top text-gray-600">${escapeHtml(item.key)}</td>
         <td class="px-4 py-3 align-top font-mono text-sm text-gray-800 break-all">${escapeHtml(item.source)}</td>
         <td class="px-4 py-3 align-top font-mono text-sm text-gray-800 break-all">${target}</td>
         <td class="px-4 py-3 align-top text-sm text-gray-600 whitespace-nowrap">${escapeHtml(item.platform || "linux/amd64")}</td>
         <td class="px-4 py-3 align-top text-sm whitespace-nowrap">${statusBadge}</td>
         <td class="px-4 py-3 align-top text-sm text-gray-500 whitespace-nowrap">${formatHistoryTime(item.syncedAt || item.updatedAt)}</td>
+        <td class="px-4 py-3 align-top text-sm whitespace-nowrap"><button type="button" class="text-red-500 hover:text-red-700 delete-btn" data-key="${escapeHtml(item.key)}">删除</button></td>
       </tr>`;
   }).join("");
 
@@ -333,7 +391,13 @@ async function handleHistoryPage(env) {
             <h1 class="text-2xl font-bold text-gray-800">Docker 镜像历史</h1>
             <p class="text-sm text-gray-500 mt-1">共 ${items.length} 条，按更新时间倒序展示</p>
           </div>
-          <a href="/" class="bg-blue-400 hover:bg-blue-500 text-white font-bold py-2 px-4 rounded-lg transition duration-300">返回同步页</a>
+          <div class="flex items-center gap-2">
+            <a href="/" class="bg-blue-400 hover:bg-blue-500 text-white font-bold py-2 px-4 rounded-lg transition duration-300">返回同步页</a>
+            <a href="/logout" class="bg-gray-300 hover:bg-gray-400 text-gray-700 font-bold py-2 px-4 rounded-lg transition duration-300">退出登录</a>
+          </div>
+        </div>
+        <div class="mb-4">
+          <input id="search" type="text" placeholder="搜索镜像名称…" class="w-full px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-400">
         </div>
         <div class="overflow-x-auto border border-gray-200 rounded-lg">
           <table class="min-w-full bg-white">
@@ -345,14 +409,47 @@ async function handleHistoryPage(env) {
                 <th class="px-4 py-3 text-left text-sm font-bold text-gray-700">平台</th>
                 <th class="px-4 py-3 text-left text-sm font-bold text-gray-700">状态</th>
                 <th class="px-4 py-3 text-left text-sm font-bold text-gray-700">同步时间</th>
+                <th class="px-4 py-3 text-left text-sm font-bold text-gray-700">操作</th>
               </tr>
             </thead>
             <tbody>
-              ${rows || `<tr><td colspan="6" class="px-4 py-8 text-center text-gray-500">暂无历史记录</td></tr>`}
+              ${rows || `<tr><td colspan="7" class="px-4 py-8 text-center text-gray-500">暂无历史记录</td></tr>`}
             </tbody>
           </table>
         </div>
       </main>
+      <script>
+        document.getElementById('search').addEventListener('input', function () {
+          const q = this.value.trim().toLowerCase();
+          document.querySelectorAll('.history-row').forEach(function (row) {
+            row.style.display = !q || row.dataset.search.includes(q) ? '' : 'none';
+          });
+        });
+        document.querySelectorAll('.delete-btn').forEach(function (btn) {
+          btn.addEventListener('click', async function () {
+            const key = btn.dataset.key;
+            if (!confirm('确认删除 ' + key + ' 的历史记录？')) {
+              return;
+            }
+            btn.disabled = true;
+            try {
+              const response = await fetch('/history', {
+                method: 'DELETE',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ key: key })
+              });
+              if (!response.ok) {
+                const result = await response.json();
+                throw new Error(result.message || response.statusText);
+              }
+              btn.closest('tr').remove();
+            } catch (error) {
+              alert('删除失败：' + error.message);
+              btn.disabled = false;
+            }
+          });
+        });
+      <\/script>
     </body>
     </html>`;
 
@@ -370,7 +467,10 @@ async function handleMainPage(env) {
         <div class="bg-white shadow-lg rounded-lg p-8 max-w-xl w-full">
           <div class="flex items-center justify-between gap-4 mb-6">
             <h1 class="text-3xl font-bold text-gray-800">Docker 镜像同步</h1>
-            <a href="/history-page" class="text-sm text-blue-600 hover:text-blue-800">查看历史</a>
+            <div class="flex items-center gap-3">
+              <a href="/history-page" class="text-sm text-blue-600 hover:text-blue-800">查看历史</a>
+              <a href="/logout" class="text-sm text-gray-500 hover:text-gray-700">退出登录</a>
+            </div>
           </div>
           <div class="border border-gray-200 rounded-lg p-6 mb-6 bg-white shadow-sm">
             <div class="mb-4">
@@ -417,6 +517,7 @@ async function handleMainPage(env) {
           </div>
           <div v-if="message" class="mt-6 p-4 rounded-lg" :class="messageClass">
             <p class="text-left overflow-auto text-gray-800 whitespace-pre-line">{{ message }}</p>
+            <p v-if="syncStatusText" class="mt-3 text-sm font-bold text-gray-700 whitespace-pre-line">{{ syncStatusText }}</p>
           </div>
         </div>
       </div>
@@ -451,11 +552,16 @@ async function handleMainPage(env) {
                 selectedHistoryKey: '',
                 loading: false,
                 message: null,
-                messageClass: null
+                messageClass: null,
+                syncStatusText: null,
+                pollTimer: null
               };
             },
             mounted() {
               this.loadHistory();
+            },
+            beforeUnmount() {
+              this.stopPolling();
             },
             methods: {
               async loadHistory() {
@@ -543,12 +649,49 @@ async function handleMainPage(env) {
                   await this.loadHistory();
                   const sourceParts = this.parseImageName(this.image.source);
                   this.selectedHistoryKey = sourceParts.repository;
+                  this.startPolling(sourceParts.repository);
                 } catch (error) {
                   this.message = \`同步请求失败：\${error.message}\`;
                   this.messageClass = 'bg-red-100 text-red-600';
                 } finally {
                   this.loading = false;
                 }
+              },
+              stopPolling() {
+                if (this.pollTimer) {
+                  clearInterval(this.pollTimer);
+                  this.pollTimer = null;
+                }
+              },
+              startPolling(key) {
+                this.stopPolling();
+                this.syncStatusText = '同步中…（自动刷新状态）';
+                const submittedAt = Date.now();
+                let ticks = 0;
+                this.pollTimer = setInterval(async () => {
+                  ticks += 1;
+                  // 最多轮询 10 分钟（每 10 秒一次）
+                  if (ticks > 60) {
+                    this.stopPolling();
+                    this.syncStatusText = '状态刷新超时，请到历史页查看结果';
+                    return;
+                  }
+                  await this.loadHistory();
+                  const item = this.historyItems.find(h => h.key === key);
+                  if (!item || !item.syncStatus || !item.syncedAt) {
+                    return;
+                  }
+                  // 只认本次提交之后回写的结果
+                  if (new Date(item.syncedAt).getTime() < submittedAt - 60000) {
+                    return;
+                  }
+                  this.stopPolling();
+                  if (item.syncStatus === 'success') {
+                    this.syncStatusText = '✅ 同步成功，可执行上方拉取命令';
+                  } else {
+                    this.syncStatusText = '❌ 同步失败' + (item.syncMessage ? '：' + item.syncMessage : '，详情见历史页');
+                  }
+                }, 10000);
               }
             },
             watch: {
@@ -598,7 +741,7 @@ function renderLoginPage() {
     </html>`;
 }
 
-function renderLoginErrorPage() {
+function renderLoginErrorPage(message = "用户名或密码不正确，请返回登录页重新输入。") {
   return `<!DOCTYPE html>
     <html>
     <head>
@@ -610,7 +753,7 @@ function renderLoginErrorPage() {
     <body class="min-h-screen bg-gradient-to-r from-pink-100 to-blue-100 flex items-center justify-center p-4">
       <div class="bg-white shadow-lg rounded-lg p-8 max-w-xl w-full">
         <h1 class="text-3xl font-bold text-center text-gray-800 mb-6">登录失败</h1>
-        <p class="text-center text-gray-600 mb-6">用户名或密码不正确，请返回登录页重新输入。</p>
+        <p class="text-center text-gray-600 mb-6">${escapeHtml(message)}</p>
         <div class="text-center">
           <a href="/login" class="block w-full bg-blue-400 hover:bg-blue-500 text-white font-bold py-2 px-4 rounded-lg transition duration-300 text-center">返回登录页</a>
         </div>
@@ -640,8 +783,15 @@ async function createSessionToken(env) {
   return `${expiresAt}.${signature}`;
 }
 
+function getSessionSecret(env) {
+  return getRequiredEnv(env, "SESSION_SECRET") || getRequiredEnv(env, "PASSWORD");
+}
+
 async function signSessionValue(value, env) {
-  const secret = env.SESSION_SECRET || env.PASSWORD || "edgeone-docker-sync";
+  const secret = getSessionSecret(env);
+  if (!secret) {
+    throw new Error("SESSION_SECRET is not configured");
+  }
   const key = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(secret),
@@ -718,22 +868,37 @@ function getRequiredEnv(env, key) {
   return env && typeof env[key] === "string" && env[key] ? env[key] : "";
 }
 
+// 镜像引用：仓库路径[:tag][@sha256:digest]，禁止空格与 shell 元字符
+const IMAGE_REF_RE = /^[a-zA-Z0-9][a-zA-Z0-9._\/-]*(:[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127})?(@sha256:[a-f0-9]{64})?$/;
+const TARGET_REF_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*(:[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127})?$/;
+const REGION_RE = /^[a-z0-9-]{1,32}$/;
+const NAMESPACE_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const PLATFORM_WHITELIST = new Set(["linux/amd64", "linux/arm64"]);
+
+function validateSyncImage(image) {
+  if (!IMAGE_REF_RE.test(image.source) || image.source.length > 255) {
+    return `源镜像格式不合法: ${image.source.slice(0, 80)}`;
+  }
+  if (!TARGET_REF_RE.test(image.target) || image.target.length > 200) {
+    return `目标镜像格式不合法: ${image.target.slice(0, 80)}`;
+  }
+  if (!REGION_RE.test(image.region)) {
+    return `地域格式不合法: ${image.region.slice(0, 40)}`;
+  }
+  if (!NAMESPACE_RE.test(image.namespace)) {
+    return `命名空间格式不合法: ${image.namespace.slice(0, 40)}`;
+  }
+  if (!PLATFORM_WHITELIST.has(image.platform)) {
+    return `平台架构仅支持 linux/amd64 或 linux/arm64`;
+  }
+  return "";
+}
+
 function parseRegion(registry) {
   const match = String(registry).match(/^registry\.cn-([a-z0-9-]+)\.aliyuncs\.com$/);
   return match ? match[1] : "";
 }
 
-function historyItem(updatedAt, source, targetName, region = "shanghai", namespace = "mirco_service", platform = "linux/amd64") {
-  return {
-    key: stripImageTag(source),
-    source,
-    targetName,
-    region,
-    namespace,
-    platform,
-    updatedAt: `${updatedAt.replace(" ", "T")}.000Z`,
-  };
-}
 
 function getDb(env) {
   const url = getRequiredEnv(env, "EDGE_DOCKER_URL");
@@ -757,18 +922,6 @@ function rowToItem(row) {
   };
 }
 
-function itemToRow(item) {
-  return {
-    ...(item.id ? { id: item.id } : {}),
-    key: item.key,
-    source: item.source,
-    target_name: item.targetName,
-    region: item.region,
-    namespace: item.namespace,
-    platform: item.platform || "linux/amd64",
-    updated_at: item.updatedAt,
-  };
-}
 
 async function loadHistoryItems(env) {
   const db = getDb(env);
@@ -786,35 +939,50 @@ async function loadHistoryItems(env) {
 
 async function saveHistoryItems(env, images) {
   const db = getDb(env);
-  const currentItems = await loadHistoryItems(env);
-  const itemMap = new Map(currentItems.map((item) => [item.key, item]));
   const updatedAt = new Date().toISOString();
+  const rows = [];
 
   for (const image of images) {
-    const source = image.source.trim();
-    const targetName = getImageNameWithTag(image.target.trim());
+    const source = String(image.source || "").trim();
+    const targetName = getImageNameWithTag(String(image.target || "").trim());
     const key = stripImageTag(source);
     if (!source || !targetName || !key) {
       continue;
     }
 
-    const existing = itemMap.get(key);
-    itemMap.set(key, {
-      id: existing ? existing.id : undefined,
+    rows.push({
       key,
       source,
-      targetName,
-      region: image.region,
-      namespace: image.namespace,
+      target_name: targetName,
+      region: image.region || "shanghai",
+      namespace: image.namespace || "mirco_service",
       platform: image.platform || "linux/amd64",
-      updatedAt,
+      updated_at: updatedAt,
     });
   }
 
-  const rows = sortHistoryItems([...itemMap.values()]).map(itemToRow);
-  const { error } = await db.from(HISTORY_TABLE).upsert(rows);
-  if (error) {
-    throw new Error(`save history failed: ${error.code || ""} ${error.message}`);
+  if (!rows.length) {
+    return;
+  }
+
+  // SDK 的 upsert 不支持 onConflict 参数（默认按主键 id 冲突），
+  // 改为按 key 先 update、未命中再 insert，避免 42P10 / 重复 key 报错
+  for (const row of rows) {
+    const { key, ...fields } = row;
+    const { data, error } = await db
+      .from(HISTORY_TABLE)
+      .update(fields)
+      .eq("key", key)
+      .select("key");
+    if (error) {
+      throw new Error(`save history failed: ${error.code || ""} ${error.message}`);
+    }
+    if (!Array.isArray(data) || data.length === 0) {
+      const { error: insertError } = await db.from(HISTORY_TABLE).insert(row);
+      if (insertError) {
+        throw new Error(`save history failed: ${insertError.code || ""} ${insertError.message}`);
+      }
+    }
   }
 }
 

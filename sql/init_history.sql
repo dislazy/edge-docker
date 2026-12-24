@@ -20,6 +20,9 @@ alter table public.docker_sync_history add column if not exists sync_status text
 alter table public.docker_sync_history add column if not exists sync_message text not null default '';
 alter table public.docker_sync_history add column if not exists synced_at timestamptz;
 
+create unique index if not exists docker_sync_history_key_uidx
+  on public.docker_sync_history (key);
+
 create index if not exists docker_sync_history_updated_at_idx
   on public.docker_sync_history (updated_at desc);
 

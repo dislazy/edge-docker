@@ -17,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         #接收Api的参数
-        images: '${{ github.event.client_payload.images }}'
+        images: ${{ github.event.client_payload.images }}
 
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
@@ -44,15 +44,28 @@ jobs:
       - name: sync ${{ matrix.images.source }}
         id: sync
         continue-on-error: true
+        # 所有外部输入均走 env，避免表达式直接插值进 shell 造成注入
         run: |
-          docker login  --username=${{secrets.SOURCE_USERNAME}} --password=${{secrets.SOURCE_PASSWORD}}
-          docker pull --platform=${{ matrix.images.platform || 'linux/amd64' }} $source_docker_image
-          docker tag $source_docker_image $target_docker_image
-          docker login --username=${{secrets.DOCKER_USERNAME}} --password=${{secrets.DOCKER_PASSWORD}} registry.cn-${{matrix.images.region}}.aliyuncs.com
-          docker push $target_docker_image
+          set -eo pipefail
+          LOG_FILE="$RUNNER_TEMP/sync.log"
+          {
+            if [ -n "$SOURCE_USERNAME" ] && [ -n "$SOURCE_PASSWORD" ]; then
+              printf '%s' "$SOURCE_PASSWORD" | docker login --username="$SOURCE_USERNAME" --password-stdin
+            fi
+            docker pull --platform="$PLATFORM" "$source_docker_image"
+            docker tag "$source_docker_image" "$target_docker_image"
+            printf '%s' "$DOCKER_PASSWORD" | docker login --username="$DOCKER_USERNAME" --password-stdin "$TARGET_REGISTRY"
+            docker push "$target_docker_image"
+          } 2>&1 | tee "$LOG_FILE"
         env:
-          source_docker_image:  ${{ matrix.images.source }}
-          target_docker_image: registry.cn-${{matrix.images.region}}.aliyuncs.com/${{matrix.images.namespace}}/${{ matrix.images.target }}
+          SOURCE_USERNAME: ${{ secrets.SOURCE_USERNAME }}
+          SOURCE_PASSWORD: ${{ secrets.SOURCE_PASSWORD }}
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+          PLATFORM: ${{ matrix.images.platform || 'linux/amd64' }}
+          source_docker_image: ${{ matrix.images.source }}
+          TARGET_REGISTRY: registry.cn-${{ matrix.images.region }}.aliyuncs.com
+          target_docker_image: registry.cn-${{ matrix.images.region }}.aliyuncs.com/${{ matrix.images.namespace }}/${{ matrix.images.target }}
 
       # 回写同步结果到数据库 + 发送消息通知（无论成功失败都执行）
       - name: report result
@@ -71,14 +84,25 @@ jobs:
             TITLE="镜像同步成功"
           fi
 
-          # 回写数据库标记同步结果
+          # 提取日志尾部作为结果详情（失败原因可在历史页直接查看）
+          LOG_FILE="$RUNNER_TEMP/sync.log"
+          MESSAGE=""
+          if [ -f "$LOG_FILE" ]; then
+            MESSAGE=$(tail -c 800 "$LOG_FILE")
+          fi
+
+          # 回写数据库标记同步结果（jq 安全构造 JSON）
           if [ -n "$CALLBACK_URL" ] && [ -n "$CALLBACK_TOKEN" ]; then
+            PAYLOAD=$(jq -n --arg source "$SOURCE" --arg status "$STATUS" --arg message "$MESSAGE" \
+              '{source: $source, status: $status, message: $message}')
             curl -sS -X POST "$CALLBACK_URL" \
               -H 'Content-Type: application/json' \
               -H "Authorization: Bearer $CALLBACK_TOKEN" \
-              -d "{\"source\":\"$SOURCE\",\"status\":\"$STATUS\"}" || echo "callback failed"
+              -d "$PAYLOAD" || echo "callback failed"
           fi
 
-          # 发送消息通知
+          # 发送消息通知（jq 安全构造 JSON）
+          CONTENT=$(printf '[任务名称]: Sync Dokcer Image To Aliyun Repo By Api\n[原始镜像]: %s\n[目标镜像]: %s\n[执行结果]: %s' "$SOURCE" "$TARGET" "$STATUS")
+          NOTIFY=$(jq -n --arg title "$TITLE" --arg content "$CONTENT" '{title: $title, content: $content}')
           curl -k -X POST -H 'Content-Type: application/json' https://huyu.songbo.fun/message \
-            -d "{\"title\":\"$TITLE\",\"content\":\"[任务名称]: Sync Dokcer Image To Aliyun Repo By Api \\n[原始镜像]: $SOURCE \\n[目标镜像]: $TARGET \\n[执行结果]: $STATUS\"}"
+            -d "$NOTIFY"

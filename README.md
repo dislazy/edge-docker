@@ -10,6 +10,9 @@ Tencent EdgeOne Pages Functions app for triggering a GitHub Actions workflow to 
 - Server-side GitHub repository dispatch.
 - Docker pull command generation after dispatch succeeds.
 - Single-image sync form with reusable history stored in EdgeOne PG.
+- Live sync status: the page polls history every 10s after dispatch and shows success/failure (with error details from the workflow log tail).
+- History page: search box, per-record delete, logout button.
+- Server-side input validation (image reference / region / namespace regex, platform whitelist) to prevent shell injection in the workflow.
 - `/healthy` health check endpoint.
 
 ## Project Structure
@@ -38,7 +41,7 @@ Configure these variables in Tencent EdgeOne:
 | `GITHUB_TOKEN` | Yes | GitHub token used to call repository dispatch. |
 | `REPO_OWNER` | Yes | GitHub repository owner. |
 | `REPO_NAME` | Yes | GitHub repository name. |
-| `SESSION_SECRET` | No | Secret used to sign login cookies. If omitted, `PASSWORD` is used. |
+| `SESSION_SECRET` | Yes* | Secret used to sign login cookies. Set a strong random value. If omitted, `PASSWORD` is used, but login is refused if both are missing. (*required once `PASSWORD` is removed) |
 | `ALIYUN_REGISTRY` | No | Default registry, for example `registry.cn-shanghai.aliyuncs.com`. |
 | `ALIYUN_NAME_SPACE` | No | Default Aliyun namespace. |
 | `EDGE_DOCKER_URL` | Yes | EdgeOne PG Data API URL (`…/rest/v1`). |
@@ -65,7 +68,9 @@ node scripts/gen-user.mjs <username> <password>
 
 The script prints an `insert ... on conflict` SQL statement. Paste and run it in the EdgeOne PG SQL editor. Re-running with the same username updates that user's password.
 
-Alternatively set the `PASSWORD` environment variable to use an emergency master password that logs in with any username — useful if the users table is temporarily unavailable. Remove it once normal accounts are in place.
+Alternatively set the `PASSWORD` environment variable to use an emergency master password that logs in with any username — useful if the users table is temporarily unavailable. Remove it once normal accounts are in place (and set `SESSION_SECRET` first).
+
+Login protection: after 5 failed password attempts an account is locked for 15 minutes. The emergency master password is not subject to lockout.
 
 ## GitHub Token Permissions
 
@@ -84,7 +89,10 @@ For a fine-grained GitHub token, grant access to the target repository and allow
 | `/` | `GET` | Main Docker image sync UI. Requires login. |
 | `/login` | `GET` | Login page. |
 | `/login` | `POST` | Username + password verification (users table or fallback password) and cookie creation. |
-| `/sync` | `POST` | Sends the GitHub repository dispatch request. Requires login. |
+| `/sync` | `POST` | Sends the GitHub repository dispatch request. Requires login. Validates all image fields server-side (max 10 images per request). |
+| `/sync-result` | `POST` | Workflow callback (Bearer `SYNC_CALLBACK_TOKEN`); writes status + log tail into history. |
+| `/history` | `DELETE` | Deletes one history record by `key`. Requires login. |
+| `/logout` | `GET/POST` | Clears the login cookie and redirects to `/login`. |
 | `/history` | `GET` | Returns previously submitted image sync history from EdgeOne PG. Requires login. |
 | `/history-page` | `GET` | Renders a table of source and target image history. Requires login. |
 | `/healthy` | `GET` | Health check endpoint. |
@@ -158,6 +166,8 @@ Do not set the output directory to `.edgeone`. The deployable source includes th
 
 ## Security Notes
 
+- Workflow shell steps take all external inputs via `env` (no expression interpolation into shell); docker logins use `--password-stdin`.
+- Callback/notification JSON is built with `jq` to avoid quoting/injection issues.
 - Do not commit `.env`.
 - Use a GitHub token scoped only to the required repository.
 - Set `SESSION_SECRET` to a strong random value in production.
