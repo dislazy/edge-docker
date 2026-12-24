@@ -102,16 +102,26 @@ async function handleLoginPost(request, env) {
     return loginSuccessResponse(env);
   }
 
-  // 用户表验证：用户名 + PBKDF2 哈希密码 + 失败锁定
+  // 用户表验证：用户名 + PBKDF2 哈希密码 + 失败锁定（锁定列缺失时自动降级）
   let db;
   let row;
+  let hasLockColumns = true;
   try {
     db = getDb(env);
-    const { data, error } = await db
+    let { data, error } = await db
       .from(USERS_TABLE)
       .select("username, password_hash, failed_attempts, locked_until")
       .eq("username", username)
       .maybeSingle();
+    if (error && error.code === "42703") {
+      // 未执行 init_users.sql 升级：退回基础列，登录仍可用，仅无锁定保护
+      hasLockColumns = false;
+      ({ data, error } = await db
+        .from(USERS_TABLE)
+        .select("username, password_hash")
+        .eq("username", username)
+        .maybeSingle());
+    }
     if (error) {
       throw new Error(`query failed: ${error.code || ""} ${error.message || ""}`);
     }
@@ -132,33 +142,37 @@ async function handleLoginPost(request, env) {
 
   const passwordOk = await verifyPasswordHash(inputPassword, row.password_hash);
   if (passwordOk) {
-    // 登录成功：清零失败计数与锁定
-    try {
-      const { error } = await db
-        .from(USERS_TABLE)
-        .update({ failed_attempts: 0, locked_until: null })
-        .eq("username", username);
-      if (error) {
+    // 登录成功：清零失败计数与锁定（列存在时）
+    if (hasLockColumns) {
+      try {
+        const { error } = await db
+          .from(USERS_TABLE)
+          .update({ failed_attempts: 0, locked_until: null })
+          .eq("username", username);
+        if (error) {
+          console.error("[login] reset attempts failed:", error.message || error);
+        }
+      } catch (error) {
         console.error("[login] reset attempts failed:", error.message || error);
       }
-    } catch (error) {
-      console.error("[login] reset attempts failed:", error.message || error);
     }
     return loginSuccessResponse(env);
   }
 
-  // 登录失败：递增计数，达阈值则锁定
-  const attempts = (Number(row.failed_attempts) || 0) + 1;
-  const patch = attempts >= MAX_FAILED_ATTEMPTS
-    ? { failed_attempts: 0, locked_until: new Date(Date.now() + LOCK_MINUTES * 60 * 1000).toISOString() }
-    : { failed_attempts: attempts };
-  try {
-    const { error } = await db.from(USERS_TABLE).update(patch).eq("username", username);
-    if (error) {
+  // 登录失败：递增计数，达阈值则锁定（列存在时）
+  if (hasLockColumns) {
+    const attempts = (Number(row.failed_attempts) || 0) + 1;
+    const patch = attempts >= MAX_FAILED_ATTEMPTS
+      ? { failed_attempts: 0, locked_until: new Date(Date.now() + LOCK_MINUTES * 60 * 1000).toISOString() }
+      : { failed_attempts: attempts };
+    try {
+      const { error } = await db.from(USERS_TABLE).update(patch).eq("username", username);
+      if (error) {
+        console.error("[login] record failure failed:", error.message || error);
+      }
+    } catch (error) {
       console.error("[login] record failure failed:", error.message || error);
     }
-  } catch (error) {
-    console.error("[login] record failure failed:", error.message || error);
   }
 
   return htmlResponse(renderLoginErrorPage(), 401);
