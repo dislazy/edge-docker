@@ -217,6 +217,22 @@ async function handleSyncPost(request, env) {
     }
   }
 
+  // 先落库拿到记录 id（并清空上一轮状态），随 dispatch 传给 workflow，回调按 id 精确回写
+  let historySaved = true;
+  let historyError = "";
+  try {
+    const ids = await saveHistoryItems(env, normalizedImages);
+    normalizedImages.forEach((image, index) => {
+      if (ids[index]) {
+        image.historyId = ids[index];
+      }
+    });
+  } catch (error) {
+    console.warn("Save sync history failed:", error);
+    historySaved = false;
+    historyError = error.message;
+  }
+
   const response = await fetch(
     `https://api.github.com/repos/${repoOwner}/${repoName}/dispatches`,
     {
@@ -253,18 +269,6 @@ async function handleSyncPost(request, env) {
       `docker pull registry.cn-${image.region}.aliyuncs.com/${image.namespace}/${image.target}`,
   );
 
-  let historySaved = true;
-  let historyError = "";
-  try {
-    await saveHistoryItems(env, normalizedImages);
-    // 清空上一轮结果，前端轮询只认本轮回调，避免旧 success 误判/一直等待
-    await resetSyncStatus(env, normalizedImages.map((image) => stripImageTag(image.source)));
-  } catch (error) {
-    console.warn("Save sync history failed:", error);
-    historySaved = false;
-    historyError = error.message;
-  }
-
   return jsonResponse({ message: "sync request sent", pullCommands, historySaved, historyError });
 }
 
@@ -291,29 +295,32 @@ async function handleSyncResultPost(request, env) {
   const source = String(payload.source || "").trim();
   const status = payload.status === "success" ? "success" : "failed";
   const syncMessage = String(payload.message || "").slice(0, 1000);
+  const historyId = Number(payload.historyId);
   const key = stripImageTag(source);
-  if (!key) {
-    return jsonResponse({ message: "source is required" }, 400);
+  if (!key && !Number.isInteger(historyId)) {
+    return jsonResponse({ message: "source or historyId is required" }, 400);
   }
 
-  // 先尝试精确更新已有记录；未命中则插入一条，保证结果不会丢
+  // 优先按 dispatch 时携带的记录 id 精确定位；无 id（旧 workflow）退回按 key
   const db = getDb(env);
   const updatedAt = new Date().toISOString();
-  const { data, error } = await db
+  let query = db
     .from(HISTORY_TABLE)
     .update({
       sync_status: status,
       sync_message: syncMessage,
       synced_at: updatedAt,
-    })
-    .eq("key", key)
-    .select("key");
+    });
+  query = Number.isInteger(historyId) && historyId > 0
+    ? query.eq("id", historyId)
+    : query.eq("key", key);
+  const { data, error } = await query.select("key");
 
   if (error) {
     return jsonResponse({ message: `update sync result failed: ${error.message}` }, 500);
   }
 
-  if (!Array.isArray(data) || data.length === 0) {
+  if ((!Array.isArray(data) || data.length === 0) && key) {
     const { error: insertError } = await db.from(HISTORY_TABLE).insert({
       key,
       source,
@@ -328,7 +335,7 @@ async function handleSyncResultPost(request, env) {
     }
   }
 
-  return jsonResponse({ code: 0, message: "ok", key, status });
+  return jsonResponse({ code: 0, message: "ok", key, historyId: Number.isInteger(historyId) ? historyId : null, status });
 }
 
 async function handleHistoryGet(env) {
@@ -937,68 +944,60 @@ async function loadHistoryItems(env) {
   return Array.isArray(data) ? sortHistoryItems(data.map(rowToItem)) : [];
 }
 
+// 按 key 先 update（同时清空上一轮同步状态）、未命中再 insert。
+// 返回与 images 等长的 id 数组（无效项为 null），随 dispatch 传给 workflow 供回调按 id 回写。
 async function saveHistoryItems(env, images) {
   const db = getDb(env);
   const updatedAt = new Date().toISOString();
-  const rows = [];
+  const ids = [];
 
   for (const image of images) {
     const source = String(image.source || "").trim();
     const targetName = getImageNameWithTag(String(image.target || "").trim());
     const key = stripImageTag(source);
     if (!source || !targetName || !key) {
+      ids.push(null);
       continue;
     }
 
-    rows.push({
-      key,
+    const fields = {
       source,
       target_name: targetName,
       region: image.region || "shanghai",
       namespace: image.namespace || "mirco_service",
       platform: image.platform || "linux/amd64",
       updated_at: updatedAt,
-    });
-  }
+      // 新一轮同步开始：清空旧结果，前端轮询只认本轮回调
+      sync_status: "",
+      sync_message: "",
+      synced_at: null,
+    };
 
-  if (!rows.length) {
-    return;
-  }
-
-  // SDK 的 upsert 不支持 onConflict 参数（默认按主键 id 冲突），
-  // 改为按 key 先 update、未命中再 insert，避免 42P10 / 重复 key 报错
-  for (const row of rows) {
-    const { key, ...fields } = row;
     const { data, error } = await db
       .from(HISTORY_TABLE)
       .update(fields)
       .eq("key", key)
-      .select("key");
+      .select("id");
     if (error) {
       throw new Error(`save history failed: ${error.code || ""} ${error.message}`);
     }
-    if (!Array.isArray(data) || data.length === 0) {
-      const { error: insertError } = await db.from(HISTORY_TABLE).insert(row);
-      if (insertError) {
-        throw new Error(`save history failed: ${insertError.code || ""} ${insertError.message}`);
-      }
-    }
-  }
-}
 
-// 新一轮同步开始时重置旧结果，避免前端把上一次的成功/失败误认为本次状态
-async function resetSyncStatus(env, keys) {
-  if (!keys.length) {
-    return;
+    if (Array.isArray(data) && data.length > 0) {
+      ids.push(data[0].id);
+      continue;
+    }
+
+    const { data: inserted, error: insertError } = await db
+      .from(HISTORY_TABLE)
+      .insert({ key, ...fields })
+      .select("id");
+    if (insertError) {
+      throw new Error(`save history failed: ${insertError.code || ""} ${insertError.message}`);
+    }
+    ids.push(Array.isArray(inserted) && inserted.length > 0 ? inserted[0].id : null);
   }
-  const db = getDb(env);
-  const { error } = await db
-    .from(HISTORY_TABLE)
-    .update({ sync_status: "", sync_message: "", synced_at: null })
-    .in("key", keys);
-  if (error) {
-    throw new Error(`reset sync status failed: ${error.code || ""} ${error.message}`);
-  }
+
+  return ids;
 }
 
 function sortHistoryItems(items) {

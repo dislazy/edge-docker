@@ -76,6 +76,7 @@ jobs:
           SOURCE: ${{ matrix.images.source }}
           TARGET: registry.cn-${{matrix.images.region}}.aliyuncs.com/${{matrix.images.namespace}}/${{ matrix.images.target }}
           SYNC_STATUS: ${{ steps.sync.outcome }}
+          HISTORY_ID: ${{ matrix.images.historyId }}
         run: |
           STATUS="failed"
           TITLE="镜像同步失败"
@@ -93,8 +94,8 @@ jobs:
 
           # 回写数据库标记同步结果（jq 安全构造 JSON）
           if [ -n "$CALLBACK_URL" ] && [ -n "$CALLBACK_TOKEN" ]; then
-            PAYLOAD=$(jq -n --arg source "$SOURCE" --arg status "$STATUS" --arg message "$MESSAGE" \
-              '{source: $source, status: $status, message: $message}')
+            PAYLOAD=$(jq -n --arg source "$SOURCE" --arg status "$STATUS" --arg message "$MESSAGE" --arg historyId "$HISTORY_ID" \
+              '{source: $source, status: $status, message: $message} + (if ($historyId | length) > 0 then {historyId: ($historyId | tonumber)} else {} end)')
             curl -sS -X POST "$CALLBACK_URL" \
               -H 'Content-Type: application/json' \
               -H "Authorization: Bearer $CALLBACK_TOKEN" \
